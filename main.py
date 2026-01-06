@@ -4,7 +4,7 @@ import sys
 
 import cv2
 
-from recognize import listen_microphone
+from audio2text import listen_microphone
 
 COMMANDS = {
     "起飞": "takeoff",

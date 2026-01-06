@@ -3,7 +3,13 @@ __pycache__
 .venv/
 
 vosk*
+data*/
+*.tgz
+
 *.pdf
 *.wav
 
 !*.py
+!*.docx
+
+~*
