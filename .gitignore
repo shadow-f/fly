@@ -15,3 +15,6 @@ data*/
 !*.docx
 
 ~*
+dji-tello-object-detection-segmentation/
+Qwen*
+bert*

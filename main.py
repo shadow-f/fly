@@ -1,10 +1,19 @@
 import threading
 import socket
 import sys
+import os
+import time
+import json
+from typing import Dict, List, Optional
 
 import cv2
 
 from audio2text import listen_microphone
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("TEXT2JSON_BERT_MODEL", os.path.join(BASE_DIR, "bert-base-chinese"))
+
+from text2json_Bert import text2json
 
 COMMANDS = {
     "起飞": "takeoff",
@@ -32,6 +41,88 @@ sock.bind(locaddr)
 _send_lock = threading.Lock()
 
 
+DEFAULT_COMMAND_PAUSE = 2.0
+TAKEOFF_LAND_PAUSE = 6.0
+MOVE_TIME_PER_CM = 0.03
+ROTATE_TIME_PER_DEGREE = 0.03
+
+
+def _guarded_sleep(seconds: float) -> None:
+    if seconds <= 0:
+        return
+    try:
+        time.sleep(seconds)
+    except Exception:
+        pass
+
+
+def _coerce_float(value: object) -> Optional[float]:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return None
+    return None
+
+
+def _execute_actions(actions: List[Dict[str, object]]) -> None:
+    for index, action in enumerate(actions, start=1):
+        action_type = action.get("type")
+        print(f"[voice] 准备执行第 {index} 个动作: {action}")
+        if action_type == "takeoff":
+            send_command("takeoff")
+            _guarded_sleep(TAKEOFF_LAND_PAUSE)
+        elif action_type == "land":
+            send_command("land")
+            _guarded_sleep(TAKEOFF_LAND_PAUSE)
+        elif action_type == "move":
+            direction = action.get("direction")
+            distance_value = _coerce_float(action.get("distance_cm"))
+            if not isinstance(direction, str) or direction not in {"forward", "back", "left", "right", "up", "down"}:
+                print(f"[voice] 未知移动方向，跳过: {action}")
+                continue
+            if distance_value is None:
+                print(f"[voice] 缺少移动距离，跳过: {action}")
+                continue
+            distance_int = int(distance_value)
+            send_command(f"{direction} {distance_int}")
+            _guarded_sleep(max(DEFAULT_COMMAND_PAUSE, abs(distance_int) * MOVE_TIME_PER_CM))
+        elif action_type == "rotate":
+            direction = action.get("direction")
+            degrees_value = _coerce_float(action.get("degrees"))
+            if direction not in {"cw", "ccw"}:
+                print(f"[voice] 未知旋转方向，跳过: {action}")
+                continue
+            if degrees_value is None:
+                print(f"[voice] 缺少旋转角度，跳过: {action}")
+                continue
+            degrees_int = int(degrees_value)
+            send_command(f"{direction} {degrees_int}")
+            _guarded_sleep(max(DEFAULT_COMMAND_PAUSE, abs(degrees_int) * ROTATE_TIME_PER_DEGREE))
+        elif action_type == "hover":
+            duration_value = _coerce_float(action.get("duration_s", DEFAULT_COMMAND_PAUSE))
+            duration_f = duration_value if duration_value is not None else DEFAULT_COMMAND_PAUSE
+            send_command("stop")
+            _guarded_sleep(max(DEFAULT_COMMAND_PAUSE, duration_f))
+        elif action_type == "speed":
+            speed_value = _coerce_float(action.get("speed_cmps"))
+            if speed_value is None:
+                print(f"[voice] 缺少速度参数，跳过: {action}")
+                continue
+            speed_int = int(speed_value)
+            send_command(f"speed {speed_int}")
+            _guarded_sleep(DEFAULT_COMMAND_PAUSE)
+        elif action_type == "stop":
+            send_command("stop")
+            _guarded_sleep(DEFAULT_COMMAND_PAUSE)
+        else:
+            print(f"[voice] 未知动作类型，跳过: {action}")
+            continue
+        print(f"[voice] 已完成第 {index} 个动作")
+
+
 def recv():
     count = 0
     while True:
@@ -54,15 +145,35 @@ def send_command(command):
 # recvThread.start()
 
 def _match_and_send(text: str):
-    """Map recognized Chinese text to SDK commands and send to Tello."""
-    # Vosk 中文模型通常会输出用空格分隔的词，这里做一次“去空格”匹配更稳。
-    normalized = text.replace(" ", "")
+    """使用 BERT 解析语音文本，并转换为 Tello SDK 命令串行执行。"""
+    cleaned = text.strip()
+    if not cleaned:
+        return
+
+    normalized = cleaned.replace(" ", "")
+    print(f"[voice] 识别文本: {cleaned}")
+
+    actions: Optional[List[Dict[str, object]]] = None
+    try:
+        parsed = text2json(cleaned)
+        candidate_actions = parsed.get("actions")
+        if isinstance(candidate_actions, list):
+            actions = [action for action in candidate_actions if isinstance(action, dict)]
+    except Exception as exc:
+        print(f"[voice] BERT 解析失败: {exc}")
+
+    if actions:
+        print(f"[voice] BERT 动作序列: {json.dumps(actions, ensure_ascii=False)}")
+        _execute_actions(actions)
+        return
+
+    print("[voice] BERT 未给出有效动作，尝试关键词回退")
     for zh, sdk in COMMANDS.items():
         if zh in normalized:
-            print(f"[voice] {text} -> {sdk}")
+            print(f"[voice] 关键词匹配 {zh} -> {sdk}")
             send_command(sdk)
             return
-    print(f"[voice] 未匹配指令: {text}")
+    print(f"[voice] 未匹配指令: {cleaned}")
 
 
 def run_voice_and_vision(model_path: str = r"./vosk-model-small-cn-0.22"):
