@@ -1,8 +1,20 @@
 __pycache__
 .idea
+.venv/
 
 vosk*
+data*/
+*.tgz
+*.mp4
+
 *.pdf
 *.wav
+*.pt
 
 !*.py
+!*.docx
+
+~*
+dji-tello-object-detection-segmentation/
+Qwen*
+bert*
