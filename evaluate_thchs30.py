@@ -7,8 +7,9 @@ import re
 import time
 from dataclasses import dataclass
 from glob import glob
-from typing import Iterable, List, Optional, Tuple
+from typing import Callable, Iterable, List, Optional, Tuple
 
+import numpy as np
 from pydub import AudioSegment
 from tqdm import tqdm
 from vosk import KaldiRecognizer, Model
@@ -85,14 +86,26 @@ def cer(ref: str, hyp: str) -> float:
     return _levenshtein(ref, hyp) / len(ref)
 
 
-def recognize_utterance(model: Model, wav_path: str) -> Tuple[str, float, float]:
+def recognize_utterance(
+    model: Model,
+    wav_path: str,
+    transform: Optional[Callable[[AudioSegment], AudioSegment]] = None,
+) -> Tuple[str, float, float]:
     """返回识别文本、处理时长、音频时长。"""
 
     audio = AudioSegment.from_file(wav_path)
     audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
 
+    if transform is not None:
+        audio = transform(audio)
+        if not isinstance(audio, AudioSegment):
+            raise TypeError("transform must return an AudioSegment instance")
+        audio = audio.set_frame_rate(16000).set_channels(1).set_sample_width(2)
+
     rec = KaldiRecognizer(model, 16000)
     raw = audio.raw_data
+    if raw is None:
+        raise ValueError("AudioSegment.raw_data unexpectedly returned None")
     chunk_size = 4000 * 2
 
     start = time.time()
@@ -105,6 +118,36 @@ def recognize_utterance(model: Model, wav_path: str) -> Tuple[str, float, float]
     return result, end - start, duration
 
 
+def _add_white_noise(
+    audio: AudioSegment, snr_db: float, rng: Optional[np.random.Generator] = None
+) -> AudioSegment:
+    """按照给定的信噪比向音频中加入白噪声。"""
+
+    if rng is None:
+        rng = np.random.default_rng()
+
+    samples = np.array(audio.get_array_of_samples()).astype(np.float32)
+    if samples.size == 0:
+        return audio
+
+    signal_rms = np.sqrt(np.mean(samples ** 2))
+    if signal_rms == 0:
+        return audio
+
+    noise_rms = signal_rms / (10 ** (snr_db / 20))
+    noise = rng.normal(0.0, noise_rms, samples.shape)
+    noisy_samples = samples + noise
+
+    dtype_map = {1: np.int8, 2: np.int16, 4: np.int32}
+    dtype = dtype_map.get(audio.sample_width)
+    if dtype is None:
+        raise ValueError(f"Unsupported sample width: {audio.sample_width}")
+
+    info = np.iinfo(dtype)
+    noisy_samples = np.clip(noisy_samples, info.min, info.max).astype(dtype)
+    return audio._spawn(noisy_samples.tobytes())
+
+
 @dataclass
 class EvalResult:
     model_path: str
@@ -115,7 +158,11 @@ class EvalResult:
     cer: float
 
 
-def evaluate_model(model_path: str, samples: Iterable[Sample]) -> EvalResult:
+def evaluate_model(
+    model_path: str,
+    samples: Iterable[Sample],
+    transform: Optional[Callable[[AudioSegment], AudioSegment]] = None,
+) -> EvalResult:
     model = Model(model_path)
     total_latency = 0.0
     total_duration = 0.0
@@ -123,7 +170,9 @@ def evaluate_model(model_path: str, samples: Iterable[Sample]) -> EvalResult:
     n = 0
 
     for sample in tqdm(list(samples), desc=f"Evaluating {model_path}"):
-        hyp, latency, duration = recognize_utterance(model, sample.wav_path)
+        hyp, latency, duration = recognize_utterance(
+            model, sample.wav_path, transform=transform
+        )
 
         hyp_norm = _keep_chinese(hyp)
         ref_norm = sample.transcript
@@ -143,6 +192,38 @@ def evaluate_model(model_path: str, samples: Iterable[Sample]) -> EvalResult:
         real_time_factor=rtf,
         cer=cer_sum / n if n else 0.0,
     )
+
+
+def evaluate_two_models_with_noise(
+    model_a_path: str,
+    model_b_path: str,
+    data_root: str,
+    split: str = "test",
+    num_samples: int = 100,
+    snr_db: float = 20.0,
+    seed: Optional[int] = None,
+) -> Tuple[EvalResult, EvalResult]:
+    """在加入指定信噪比白噪声的情况下评估两个模型的 CER。"""
+
+    samples = load_split(data_root, split)
+    if not samples:
+        raise ValueError(f"No samples found under {data_root} for split '{split}'")
+
+    selected = samples[:num_samples]
+    if len(selected) < num_samples:
+        tqdm.write(
+            f"Warning: requested {num_samples} samples but only {len(selected)} are available."
+        )
+
+    rng = np.random.default_rng(seed)
+
+    def transform(audio: AudioSegment) -> AudioSegment:
+        return _add_white_noise(audio, snr_db, rng)
+
+    res_a = evaluate_model(model_a_path, selected, transform=transform)
+    res_b = evaluate_model(model_b_path, selected, transform=transform)
+
+    return res_a, res_b
 
 
 def parse_args() -> argparse.Namespace:
@@ -187,4 +268,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # main()
+    res_a, res_b = evaluate_two_models_with_noise(
+        model_a_path="vosk-model-small-cn-0.22",
+        model_b_path="vosk-model-cn-0.22",
+        data_root="./data_thchs30",
+        split="test",       # 可选：train/dev/test
+        num_samples=20,     # 可选调整
+        snr_db=60,          # 可选信噪比
+        seed=42             # 可选：设定后噪声可复现
+    )
+    print(res_a.cer, res_b.cer)
